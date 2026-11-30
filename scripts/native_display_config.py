@@ -145,6 +145,16 @@ def decode_monitors(reply):
             friendly = specification[2] if isinstance(specification[2], str) and specification[2] else item['connector']
         modes = entry['modes']
         if len(modes) > 64:
+            # Laptop panels can advertise ~100 modes, mostly one size at near-identical rates
+            # (59.97/60.00 Hz). Windows gets one per size and whole-hertz rate; mode changes
+            # still match against the full list in decode_state.
+            kept = {}
+            for mode in modes:
+                key = (mode['width'], mode['height'], round(mode['refresh']))
+                if key not in kept or mode is entry['current']:
+                    kept[key] = mode
+            modes = list(kept.values())
+        if len(modes) > 64:
             raise ValueError('Display mode list is outside the native bridge scope')
         result.append(dict(index=index, connector=item['connector'],
                            gdi_name='\\\\.\\DISPLAY%d' % (index + 1),

@@ -32,7 +32,7 @@ packages=(build-essential gcc-mingw-w64-x86-64 meson ninja-build pkg-config jq c
           libjson-c-dev libx11-dev libxfixes-dev libpipewire-0.3-dev libspa-0.2-dev libvulkan-dev glslang-tools
           libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libfcitx5core-dev libfcitx5utils-dev
           libei-dev fcitx5-modules-dev xvfb xclip python3-gi python3-dbus gir1.2-gtk-3.0 gir1.2-atspi-2.0
-          libavcodec-dev libavutil-dev libswscale-dev libva-dev libva-utils libwine-dev)
+          libavcodec-dev libavutil-dev libswscale-dev libva-dev vainfo libwine-dev)
 
 usage() {
     cat <<'EOF'
@@ -221,6 +221,7 @@ if should_run 2; then
         ok "安装包：$installer"
         run mkdir -p "$(dirname "$prefix")"
         run "${wine_env[@]}" "$wine_dir/wineboot" -u
+        run chmod 0700 "$prefix"  # the service refuses a prefix other users can enter
         run "${wine_env[@]}" "$wine_dir/wine" "$installer" /S
         run "${wine_env[@]}" "$wine_dir/wineserver" -w
         ((dry_run)) || [[ -f "$server_exe" ]] || die "安装包运行结束，但没有找到 GameViewerServer.exe。"
@@ -230,9 +231,17 @@ if should_run 2; then
 
     if ((login)) || ! signed_in; then
         info "接下来会打开 UU 窗口：请登录你的 UU 账号，登录成功后从托盘图标${bold}完全退出${reset} UU。"
-        printf '   %s$ wine GameViewer.exe%s\n' "$dim" "$reset"
-        ((dry_run)) || "${wine_env[@]}" "$wine_dir/wine" 'C:\Program Files\Netease\GameViewer\GameViewer.exe' \
-            >/dev/null 2>&1 &
+        # UU 4.42+ stays on its splash screen until GameViewerService is bootstrapped, so open
+        # the login window through UUWay's bootstrap, as uuway_cli.py does for AMD.
+        login_stage="$state_dir/login-support"
+        run bash "$repo_dir/scripts/build-uu-native-bootstrap.sh"
+        run mkdir -p -m 0700 "$state_dir" "$login_stage"
+        run cp "$repo_dir/build/native-presenter/uu-native-bootstrap.exe" "$login_stage/bootstrap.exe"
+        run cp "$repo_dir/build/native-presenter/uu-native-winlogon.exe" "$login_stage/winlogon.exe"
+        printf '   %s$ wine bootstrap.exe --login GameViewer.exe%s\n' "$dim" "$reset"
+        ((dry_run)) || UURB_NATIVE_BOOTSTRAP=1 "${wine_env[@]}" "$wine_dir/wine" "$login_stage/bootstrap.exe" \
+            --login 'C:\Program Files\Netease\GameViewer\GameViewer.exe' UURB-NATIVE-LOGIN \
+            >>"$state_dir/login.log" 2>&1 || true &
         wait_for_user "在 UU 里登录并完全退出"
         ((dry_run)) || signed_in || warn "没有检测到登录信息；如果连接不上，请用 ./install.sh --login 重新登录。"
         run "${wine_env[@]}" "$wine_dir/wineserver" -k || true
@@ -241,6 +250,8 @@ if should_run 2; then
     # UU's terminal starts PowerShell; Wine must load UUWay's stand-in, not its placeholder.
     run "${wine_env[@]}" "$wine_dir/wine" reg add 'HKCU\Software\Wine\DllOverrides' \
         /v powershell.exe /t REG_SZ /d native /f
+    # Booting the prefix for reg also auto-starts GameViewerService, so -w alone never returns.
+    run "${wine_env[@]}" "$wine_dir/wineserver" -k || true
     run "${wine_env[@]}" "$wine_dir/wineserver" -w
 fi
 
@@ -249,6 +260,10 @@ current_step=3
 if should_run 3; then
     step_title 3 "构建原生运行时（第一次需要十几分钟）"
     cd "$repo_dir"
+    # libpipewire-0.3-dev/libspa-0.2-dev from step 1 provide these; same as packaging/container-build.sh.
+    export UURB_PIPEWIRE_HEADERS="${UURB_PIPEWIRE_HEADERS:-/usr/include}"
+    # glslang-tools from step 1 provides the cursor shader compiler (as in build-amd-runtime.sh).
+    export UURB_GLSLANG="${UURB_GLSLANG:-$(command -v glslangValidator || true)}"
     if [[ "$gpu_backend" == nvidia ]]; then
         [[ -f /usr/local/cuda/include/cuda.h ]] || ((dry_run)) ||
             die "缺少 /usr/local/cuda/include/cuda.h（CUDA 12.1 头文件）。AMD 用户不需要 CUDA；也可以直接安装发布页的 .deb。"
@@ -265,7 +280,8 @@ if should_run 3; then
         run env UURB_AMD_BASE="$repo_dir" bash scripts/build-amd-runtime.sh
     fi
     run mkdir -p "build/backends/$gpu_backend"
-    run cp -a build/dxvk-capture build/helpers build/native-presenter "build/backends/$gpu_backend/"
+    # A re-run overwrites the previous copy, whose git pack files are read-only.
+    run cp -a --remove-destination build/dxvk-capture build/helpers build/native-presenter "build/backends/$gpu_backend/"
     if ((with_console)); then
         run bash scripts/build-uu-settings.sh
     fi
@@ -328,6 +344,8 @@ if should_run 6; then
     if systemctl --user is-active --quiet uu-native-bridge 2>/dev/null; then
         run systemctl --user stop uu-native-bridge
     fi
+    # The service refuses a prefix other users can enter; older installs left it 0775.
+    run chmod go-rwx "$prefix"
     service_options=()
     if [[ ! -f "$config_dir/native-runtime.json" ]]; then
         service_options=(--cursor-mode "$cursor_mode" --preserve-display-session)
@@ -343,8 +361,9 @@ if should_run 6; then
         --prefix "$prefix" --config-directory "$config_dir"
     # The registry command starts a short-lived Wine server.  Reap it fully
     # before the bridge's Wine runtime is allowed to initialize.
-    run env "WINEPREFIX=$prefix" WINEDEBUG=-all "$wine_dir/wineserver" -k
-    run env "WINEPREFIX=$prefix" WINEDEBUG=-all "$wine_dir/wineserver" -w
+    # Either may find no server left to reap and exit non-zero; that is the goal, not an error.
+    run env "WINEPREFIX=$prefix" WINEDEBUG=-all "$wine_dir/wineserver" -k || true
+    run env "WINEPREFIX=$prefix" WINEDEBUG=-all "$wine_dir/wineserver" -w || true
 
     # Phone IME text goes through Fcitx5 when it runs, otherwise through the portal.
     if [[ ! -f "$config_dir/text-backend.json" ]]; then
@@ -355,10 +374,13 @@ if should_run 6; then
         if ((dry_run)); then
             info "（演练）会写入 $config_dir/text-backend.json：$backend"
         else
-            printf '{"version":1,"backend":"%s"}' "$backend" >"$config_dir/text-backend.json"
+            # The bridge refuses a config other users can read, like native-runtime.json.
+            (umask 077; printf '{"version":1,"backend":"%s"}' "$backend" >"$config_dir/text-backend.json")
         fi
         ok "手机输入法文字通道：$backend"
     fi
+    # Earlier installers wrote it 0664; the bridge would fail to start on every re-run.
+    ((dry_run)) || chmod go-rwx "$config_dir/text-backend.json"
 
     if [[ "$desktop_backend" == hyprland ]]; then
         run systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE
@@ -381,6 +403,12 @@ fi
 current_step=7
 if should_run 7 && ((with_console)); then
     step_title 7 "安装控制台"
+    # Wine creates its menu tree with the session umask (often 0002); the launcher
+    # migration refuses group-writable parents before retiring UU's own entry.
+    for path in "$HOME/.local/share/applications/wine" "$HOME/.local/share/applications/wine/Programs" \
+                "$HOME/.local/share/applications/wine/Programs/UU远程.desktop"; do
+        if [[ -e "$path" && ! -L "$path" ]]; then run chmod go-w "$path"; fi
+    done
     run "$python" "$repo_dir/scripts/install-uu-settings.py"
     ok "已添加到应用菜单：UUWay 控制台"
     info "显示页可管理多屏/超级屏；软件更新页可手动或自动检查更新（源码安装不支持 OTA 安装）"

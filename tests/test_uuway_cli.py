@@ -408,6 +408,11 @@ class PrefixStepTests(CliCase):
     def test_a_fresh_prefix_is_made_private_for_the_service_that_requires_it(self):
         ctx = self.record_commands(self.context(installer=self.root / "UURemote_Setup.exe"))
         (self.root / "UURemote_Setup.exe").write_bytes(b"MZ")
+        # A fresh install builds the login bootstrap before opening the window.
+        stage = self.checkout / "build/native-presenter"
+        stage.mkdir(parents=True)
+        for name in ("uu-native-bootstrap.exe", "uu-native-winlogon.exe"):
+            (stage / name).write_bytes(b"MZ")
         server = ctx.server_exe
 
         def run(argv, **kwargs):

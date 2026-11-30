@@ -533,20 +533,22 @@ def open_uu(ctx):
     wine = WINE_DIR / 'wine'
     executable = r'C:\Program Files\Netease\GameViewer\GameViewer.exe'
     env = ctx.wine_env()
-    argv = [str(wine), executable]
-    if backend_for_context(ctx) == 'amd':
-        if unit_active(ctx, 'uu-native-bridge'):
-            raise SetupError('UU 后台运行在独立显示中，无法在桌面打开它的窗口。需要重新登录时请运行 uuway setup --login。')
-        stage = ctx.state_dir / 'login-support'
-        if not ctx.dry_run:
-            stage.mkdir(parents=True, exist_ok=True, mode=0o700)
-            for source, target in [('uu-native-bootstrap.exe', 'bootstrap.exe'),
-                                   ('uu-native-winlogon.exe', 'winlogon.exe')]:
-                shutil.copy2((backend_root('amd') or ROOT / 'build') / 'native-presenter' / source,
-                             stage / target)
-        argv = [str(wine), str(stage / 'bootstrap.exe'), '--login', executable,
-                'UURB-NATIVE-LOGIN-AMD']
-        env['UURB_NATIVE_BOOTSTRAP'] = '1'
+    # UU is single-instance per prefix and the bridge keeps its own UU in an
+    # isolated display, so a direct launch only hands off and exits.
+    if unit_active(ctx, 'uu-native-bridge'):
+        raise SetupError('UU 后台运行在独立显示中，无法在桌面打开它的窗口。需要重新登录时请运行 uuway setup --login。')
+    backend = backend_for_context(ctx)
+    stage = ctx.state_dir / 'login-support'
+    if not ctx.dry_run:
+        stage.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for source, target in [('uu-native-bootstrap.exe', 'bootstrap.exe'),
+                               ('uu-native-winlogon.exe', 'winlogon.exe')]:
+            shutil.copy2((backend_root(backend) or ROOT / 'build') / 'native-presenter' / source,
+                         stage / target)
+    # UU 4.42+ stays on its splash screen until GameViewerService is bootstrapped.
+    argv = [str(wine), str(stage / 'bootstrap.exe'), '--login', executable,
+            f'UURB-NATIVE-LOGIN-{backend.upper()}']
+    env['UURB_NATIVE_BOOTSTRAP'] = '1'
     if ctx.dry_run:
         ctx.run(argv, env=env)
         return

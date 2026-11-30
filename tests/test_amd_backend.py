@@ -157,6 +157,26 @@ int main(void) {
             self.assertEqual(launch.call_args.kwargs['env']['UURB_NATIVE_BOOTSTRAP'], '1')
             self.assertEqual((ctx.state_dir / 'login-support/winlogon.exe').read_bytes(), b'uu-native-winlogon.exe')
 
+    def test_login_bootstraps_service_for_nvidia_too(self):
+        # UU 4.42+ stays on its splash until GameViewerService is bootstrapped,
+        # so NVIDIA must use the same login bootstrap as AMD.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / 'build/native-presenter'
+            stage.mkdir(parents=True)
+            for name in ('uu-native-bootstrap.exe', 'uu-native-winlogon.exe'):
+                (stage / name).write_bytes(name.encode())
+            ctx = Mock(dry_run=False, state_dir=root / 'state')
+            ctx.wine_env.return_value = {'WINEPREFIX': str(root / 'prefix')}
+            with patch.object(cli, 'ROOT', root), patch.object(cli, 'amd_backend_enabled', return_value=False), \
+                    patch.object(cli, 'unit_active', return_value=False), patch.object(cli.subprocess, 'Popen') as launch:
+                cli.open_uu(ctx)
+            argv = launch.call_args.args[0]
+            self.assertEqual(argv[2], '--login')
+            self.assertEqual(argv[4], 'UURB-NATIVE-LOGIN-NVIDIA')
+            self.assertEqual(launch.call_args.kwargs['env']['UURB_NATIVE_BOOTSTRAP'], '1')
+            self.assertEqual((ctx.state_dir / 'login-support/bootstrap.exe').read_bytes(), b'uu-native-bootstrap.exe')
+
     def test_open_with_running_bridge_explains_isolation_without_launching(self):
         with tempfile.TemporaryDirectory() as directory:
             ctx = Mock(dry_run=False, state_dir=Path(directory))

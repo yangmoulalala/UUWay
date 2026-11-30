@@ -65,10 +65,18 @@ UU):
 scripts/stage-uu-release.sh --installer /path/to/UURemote_Setup.exe --sandbox-install
 ```
 
-Sign in once. From the Wayland desktop (Wine uses Xwayland):
+Sign in once. UU 4.42+ stays on its splash screen until `GameViewerService` is bootstrapped, so
+launch the login window through the bootstrap instead of starting `GameViewer.exe` directly (Wine
+uses Xwayland):
 
 ```bash
-/opt/wine-stable/bin/wine "C:\\Program Files\\Netease\\GameViewer\\GameViewer.exe"
+scripts/build-uu-native-bootstrap.sh
+mkdir -p -m 0700 ~/.local/state/uurb/login-support
+cp build/native-presenter/uu-native-bootstrap.exe ~/.local/state/uurb/login-support/bootstrap.exe
+cp build/native-presenter/uu-native-winlogon.exe ~/.local/state/uurb/login-support/winlogon.exe
+UURB_NATIVE_BOOTSTRAP=1 /opt/wine-stable/bin/wine \
+  ~/.local/state/uurb/login-support/bootstrap.exe --login \
+  "C:\\Program Files\\Netease\\GameViewer\\GameViewer.exe" UURB-NATIVE-LOGIN
 ```
 
 Log in, then quit UU completely. Finally let Wine load the terminal proxy instead of its built-in
