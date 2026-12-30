@@ -51,6 +51,9 @@ class ConsoleInstallTests(unittest.TestCase):
         self.assertEqual((first / "assets/uuway-penguin.bmp").read_bytes(), b"fixture-bitmap")
         self.assertEqual((second / "assets/uuway-penguin.bmp").read_bytes(), b"updated-fixture-bitmap")
         self.assertEqual((second / "uuway-console").read_bytes(), installer.SOURCE.read_bytes())
+        client_entry = (self.home / ".local/share/applications/uu-remote-login.desktop").read_text()
+        self.assertIn("Name=UU远程\n", client_entry)
+        self.assertIn("uuway_cli.py\" open --notify\n", client_entry)
 
     def test_modified_installed_artwork_is_not_silently_reused(self):
         release = self.install()

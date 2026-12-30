@@ -540,6 +540,18 @@ def apply_desktop_image(prefix, config_directory):
         return False
 
 
+def retire_vendor_launchers(config_directory):
+    """Best-effort cleanup if a vendor UU upgrade regenerated Wine's desktop entry."""
+    if config_directory.name != 'uurb' or config_directory.parent.name != '.config':
+        return False
+    try:
+        import native_launcher_migration
+        result = native_launcher_migration.retire_legacy_launchers(config_directory.parent.parent)
+        return bool(result.get('changed'))
+    except (ImportError, OSError, ValueError):
+        return False
+
+
 def text_configuration(config, config_directory):
     """Explicit backend choice; never fall back after a native IME failure."""
     try:
@@ -578,6 +590,7 @@ def run(config_path, preserve_display_session=False, allow_display_reconfigure=F
     # happen only in the one-time Wine mapping phase, so changes made from the
     # console survived in JSON but never reached HKCU after a restart.
     apply_desktop_image(Path(config['prefix']), config_path.parent)
+    retire_vendor_launchers(config_path.parent)
     # Expose the native display catalogue to UU so its mode list stays
     # complete.  The native bridge is read-only by default; only an explicit
     # opt-in enables remote writes to Mutter.
@@ -617,6 +630,7 @@ def run(config_path, preserve_display_session=False, allow_display_reconfigure=F
                 if str(error) in (trial.VENDOR_UPDATE_RESTART, trial.VENDOR_UPDATE_ROLLBACK):
                     if stopping:
                         return
+                    retire_vendor_launchers(config_path.parent)
                     terminal_bridge.stop()
                     if terminal_bridge.start():
                         trial.event('native_terminal_bridge_ready')

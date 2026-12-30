@@ -1,6 +1,7 @@
 """uuway setup/doctor/uninstall: each step is idempotent and touches only what it owns."""
 from argparse import Namespace
 from contextlib import redirect_stdout
+import fcntl
 import importlib.util
 import io
 import json
@@ -11,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -1766,6 +1767,148 @@ class DoctorTests(CliCase):
         failed = {item["name"] for item in results if item["level"] == "fail"}
         self.assertIn("服务配置", failed)
         self.assertIn("UU 已安装", failed)
+
+
+class DesktopClientLaunchTests(CliCase):
+    def test_wine_env_always_disables_winemenubuilder(self):
+        ctx = self.context()
+        self.assertEqual(ctx.wine_env()["WINEDLLOVERRIDES"], "winemenubuilder.exe=d")
+        self.assertEqual(ctx.wine_env(WINEDLLOVERRIDES="mscoree,mshtml=")["WINEDLLOVERRIDES"],
+                         "mscoree,mshtml=;winemenubuilder.exe=d")
+
+    def test_stage_login_support_skips_unchanged_and_replaces_atomically(self):
+        ctx = self.context()
+        stage_src = self.checkout / "build/native-presenter"
+        stage_src.mkdir(parents=True, exist_ok=True)
+        (stage_src / "uu-native-bootstrap.exe").write_bytes(b"v1-bootstrap")
+        (stage_src / "uu-native-winlogon.exe").write_bytes(b"v1-winlogon")
+        stage = cli.stage_login_support(ctx, "nvidia")
+        first_inode = (stage / "bootstrap.exe").stat().st_ino
+        # Identical bytes keep the same inode untouched.
+        cli.stage_login_support(ctx, "nvidia")
+        self.assertEqual((stage / "bootstrap.exe").stat().st_ino, first_inode)
+        # Updated binary replaces atomically via a fresh inode instead of truncating in place.
+        (stage_src / "uu-native-bootstrap.exe").write_bytes(b"v2-bootstrap")
+        cli.stage_login_support(ctx, "nvidia")
+        self.assertEqual((stage / "bootstrap.exe").read_bytes(), b"v2-bootstrap")
+        self.assertNotEqual((stage / "bootstrap.exe").stat().st_ino, first_inode)
+
+    def test_launch_pauses_bridge_waits_for_exit_and_restores_bridge(self):
+        self.make_prefix()
+        ctx = self.context()
+        events = []
+        active = {"bridge": True}
+
+        def fake_unit_active(c, name):
+            return active["bridge"]
+
+        def fake_systemctl(c, *args):
+            events.append(("systemctl", *args))
+            if args == ("stop", cli.BRIDGE_UNIT):
+                active["bridge"] = False
+            elif args == ("start", cli.BRIDGE_UNIT):
+                active["bridge"] = True
+            return completed(["systemctl", "--user", *args], 0)
+
+        def fake_stop_wine(c, *, kill=False, timeout=15):
+            events.append(("wineserver", kill))
+
+        proc = Mock()
+        proc.wait.side_effect = lambda: (events.append(("wait", (ctx.state_dir / "login-session.json").read_text())), 0)[1]
+
+        with patch.object(cli, "unit_active", side_effect=fake_unit_active), \
+                patch.object(cli, "systemctl", side_effect=fake_systemctl), \
+                patch.object(cli, "stop_prefix_wine", side_effect=fake_stop_wine), \
+                patch.object(cli, "stop_login_bootstrap", side_effect=lambda *a, **kw: events.append(("stop_bootstrap",))), \
+                patch.object(cli, "open_uu", return_value=proc) as open_mock, \
+                patch.object(cli, "notify_desktop") as notify_mock:
+            code = cli.launch_desktop_uu(ctx, notify=True)
+
+        self.assertEqual(code, 0)
+        open_mock.assert_called_once_with(ctx)
+        self.assertEqual(events[0], ("systemctl", "stop", cli.BRIDGE_UNIT))
+        self.assertEqual(events[1], ("wineserver", False))
+        self.assertEqual(events[2][0], "wait")
+        self.assertEqual(json.loads(events[2][1])["phase"], "running")
+        self.assertEqual(events[3], ("stop_bootstrap",))
+        self.assertEqual(events[4], ("wineserver", True))
+        self.assertEqual(events[5], ("systemctl", "start", cli.BRIDGE_UNIT))
+        self.assertFalse((ctx.state_dir / "login-session.json").exists())
+        self.assertGreaterEqual(notify_mock.call_count, 2)
+
+    def test_launch_restores_bridge_even_when_open_fails(self):
+        self.make_prefix()
+        ctx = self.context()
+        calls = []
+
+        def fake_systemctl(c, *args):
+            calls.append(args)
+            return completed(["systemctl", "--user", *args], 0)
+
+        with patch.object(cli, "unit_active", return_value=True), \
+                patch.object(cli, "systemctl", side_effect=fake_systemctl), \
+                patch.object(cli, "stop_prefix_wine"), \
+                patch.object(cli, "stop_login_bootstrap"), \
+                patch.object(cli, "open_uu", side_effect=RuntimeError("boom")), \
+                patch.object(cli, "notify_desktop"):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                cli.launch_desktop_uu(ctx, notify=True)
+
+        self.assertIn(("stop", cli.BRIDGE_UNIT), calls)
+        self.assertIn(("start", cli.BRIDGE_UNIT), calls)
+        self.assertFalse((ctx.state_dir / "login-session.json").exists())
+
+    def test_repeat_click_while_starting_does_not_spawn_second_instance(self):
+        self.make_prefix()
+        ctx = self.context()
+        ctx.state_dir.mkdir(mode=0o700, parents=True)
+        (ctx.state_dir / "login-session.json").write_text(json.dumps({"phase": "starting"}))
+        lock_fd = os.open(ctx.state_dir / "login.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(cli, "open_uu") as open_mock, \
+                    patch.object(cli, "notify_desktop") as notify_mock:
+                code = cli.launch_desktop_uu(ctx, notify=True)
+            self.assertEqual(code, 0)
+            open_mock.assert_not_called()
+            notify_mock.assert_called_once()
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    def test_repeat_click_while_running_raises_existing_window_and_returns(self):
+        self.make_prefix()
+        ctx = self.context()
+        ctx.state_dir.mkdir(mode=0o700, parents=True)
+        (ctx.state_dir / "login-session.json").write_text(json.dumps({"phase": "running"}))
+        lock_fd = os.open(ctx.state_dir / "login.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        raise_proc = Mock()
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(cli, "unit_active", return_value=False), \
+                    patch.object(cli, "open_uu", return_value=raise_proc) as open_mock:
+                code = cli.launch_desktop_uu(ctx, notify=True)
+            self.assertEqual(code, 0)
+            open_mock.assert_called_once_with(ctx)
+            raise_proc.wait.assert_called_once_with(timeout=10)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    def test_launchers_step_manages_and_uninstall_removes_client_entry(self):
+        self.make_prefix()
+        ctx = self.record_commands(self.context(purge=False))
+        client_entry = self.home / ".local/share/applications/uu-remote-login.desktop"
+        with patch("native_launcher_migration.retire_legacy_launchers", return_value={"changed": 0}):
+            self.assertFalse(cli.launchers_done(ctx))
+            self.quiet(cli.launchers_run, ctx)
+            self.assertTrue(cli.launchers_done(ctx))
+        self.assertTrue(client_entry.is_file())
+        self.assertIn("Name=UU远程\n", client_entry.read_text())
+        args = Namespace(dry_run=False, yes=True, prefix=self.prefix, purge=False)
+        with patch.object(cli, "Context", return_value=ctx):
+            self.quiet(cli.command_uninstall, args)
+        self.assertFalse(client_entry.exists())
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import shutil
 import stat
 import tempfile
 
-from native_launcher_migration import retire_legacy_launchers
+from native_launcher_migration import install_client_launcher, retire_legacy_launchers
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scripts/uuway_console.py"
@@ -88,6 +88,12 @@ def run():
         if os.path.exists(name):
             os.unlink(name)
     migration = retire_legacy_launchers()
+    client_exec = f'/usr/bin/python3 "{ROOT / "scripts/uuway_cli.py"}" open --notify'
+    client_launcher = None
+    try:
+        client_launcher = install_client_launcher(client_exec)
+    except ValueError as error:
+        print("桌面客户端入口未更新：" + str(error))
     config = Path.home() / '.config/uurb'
     _safe_directory(config)
     tools = config / 'console-tools.json'
@@ -103,6 +109,8 @@ def run():
         if os.path.exists(temporary):
             os.unlink(temporary)
     print("UUWay 控制台已安装；菜单入口：UUWay 控制台；未重启服务")
+    if client_launcher and client_launcher.get("changed"):
+        print("UU 远程桌面客户端入口已更新：UU远程（自动暂停并在完全退出后恢复桥接）")
     if migration["changed"]:
         print("旧 UU 入口已停用并备份：" + migration["backup"])
         print("运行 systemctl --user daemon-reload 以加载旧服务保护配置")

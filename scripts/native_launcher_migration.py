@@ -6,6 +6,8 @@ import stat
 import tempfile
 
 MARKER = '# Managed by UURB native launcher migration\n'
+CLIENT_MARKER = '# Managed by UUWay desktop launcher\n'
+CLIENT_DESKTOP_NAME = 'uu-remote-login.desktop'
 GUARD = MARKER + '[Unit]\nConditionPathExists=!%h/.config/uurb/native-runtime.json\n'
 RETIRED = (MARKER + '[Desktop Entry]\nType=Application\nName=UU 远程（旧入口，已停用）\n'
            'Exec=/usr/bin/gtk-launch uuway\nHidden=true\nNoDisplay=true\nTerminal=false\n')
@@ -129,3 +131,93 @@ def retire_legacy_launchers(home=None):
             atomic_text(saved, old)
         atomic_text(path, new)
     return dict(changed=len(changes), backup=str(backup), daemon_reload_required=True)
+
+
+def client_launcher_text(exec_command):
+    if any(c in exec_command for c in ('\n', '\r', '`', '$')):
+        raise ValueError('Unsupported desktop command path')
+    return (
+        CLIENT_MARKER +
+        '[Desktop Entry]\n'
+        'Type=Application\n'
+        'Name=UU远程\n'
+        'Name[en]=UU Remote\n'
+        'Keywords=UU;UU远程;控制端;登录;GameViewer;Remote;\n'
+        'Comment=打开 UU 远程桌面客户端（控制端 / 登录）；自动暂停并在完全退出后恢复 UUWay 后台被控服务\n'
+        f'Exec={exec_command}\n'
+        'Icon=024B_GameViewer.0\n'
+        'Terminal=false\n'
+        'StartupNotify=true\n'
+        'StartupWMClass=gameviewer.exe\n'
+        'Categories=Network;RemoteAccess;\n'
+    )
+
+
+def recognized_client_launcher(text):
+    if text.startswith(CLIENT_MARKER):
+        return True
+    ini = configparser.ConfigParser(interpolation=None)
+    try:
+        ini.read_string(text)
+        command = ini['Desktop Entry']['Exec']
+    except (configparser.Error, KeyError):
+        return False
+    return 'uuway-login-desktop.sh' in command or 'uuway-login.sh' in command
+
+
+def _ensure_menu_dir(home, menu):
+    current = home
+    info = current.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o002:
+        raise ValueError('Unsafe client launcher directory')
+    for part in menu.relative_to(home).parts:
+        current /= part
+        if not current.exists() and not current.is_symlink():
+            current.mkdir(mode=0o755)
+            os.chmod(current, 0o755)
+        info = current.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o002:
+            raise ValueError('Unsafe client launcher directory')
+
+
+def _client_file_text(path):
+    if not path.exists() and not path.is_symlink():
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'r') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o002 or info.st_size > 16384:
+            raise ValueError('Unsafe existing UU client launcher file')
+        text = stream.read(16385)
+        if len(text) > 16384:
+            raise ValueError('Oversized UU client launcher file')
+        return text
+
+
+def install_client_launcher(exec_command, home=None):
+    """Install or update the managed UU desktop client launcher safely."""
+    home = Path.home() if home is None else Path(home)
+    menu = home / '.local/share/applications'
+    _ensure_menu_dir(home, menu)
+    path = menu / CLIENT_DESKTOP_NAME
+    old = _client_file_text(path)
+    if old is not None and not recognized_client_launcher(old):
+        raise ValueError('Unrecognized UU client menu entry; preserving it')
+    new = client_launcher_text(exec_command)
+    if old == new and (path.lstat().st_mode & 0o777) == 0o644:
+        return dict(changed=False, path=str(path))
+    atomic_text(path, new)
+    return dict(changed=True, path=str(path))
+
+
+def remove_client_launcher(home=None):
+    """Remove the managed UU desktop client launcher; preserve unrelated files."""
+    home = Path.home() if home is None else Path(home)
+    path = home / '.local/share/applications' / CLIENT_DESKTOP_NAME
+    if not path.exists() and not path.is_symlink():
+        return False
+    old = _client_file_text(path)
+    if old is None or not old.startswith(CLIENT_MARKER):
+        return False
+    path.unlink()
+    return True

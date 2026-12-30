@@ -81,6 +81,45 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(path.read_text(), migration.RETIRED)
             self.assertEqual((Path(result['backup']) / path.relative_to(home)).read_text(), vendor)
 
+    def test_client_launcher_install_adopt_idempotent_and_remove(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            menu = self.setup_home(home)
+            path = menu / migration.CLIENT_DESKTOP_NAME
+            # Adopt an earlier manual uuway-login-desktop.sh launcher in place
+            # (even when created under Ubuntu's default 0002 umask as 0775).
+            path.write_text('[Desktop Entry]\nType=Application\nName=UU远程登录\n'
+                            'Exec=/home/user/UUWay/scripts/uuway-login-desktop.sh\n')
+            path.chmod(0o775)
+            cmd = '/usr/bin/uuway open --notify'
+            first = migration.install_client_launcher(cmd, home)
+            self.assertTrue(first['changed'])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+            text = path.read_text()
+            self.assertTrue(text.startswith(migration.CLIENT_MARKER))
+            self.assertIn('Name=UU远程\n', text)
+            self.assertIn(f'Exec={cmd}\n', text)
+            self.assertIn('StartupNotify=true\n', text)
+            self.assertIn('StartupWMClass=gameviewer.exe\n', text)
+            self.assertFalse(migration.install_client_launcher(cmd, home)['changed'])
+            self.assertTrue(migration.remove_client_launcher(home))
+            self.assertFalse(path.exists())
+            self.assertFalse(migration.remove_client_launcher(home))
+
+    def test_client_launcher_preserves_unrecognized_entry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            menu = self.setup_home(home)
+            path = menu / migration.CLIENT_DESKTOP_NAME
+            custom = '[Desktop Entry]\nType=Application\nName=Custom\nExec=/usr/bin/true\n'
+            path.write_text(custom)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                migration.install_client_launcher('/usr/bin/uuway open --notify', home)
+            self.assertEqual(path.read_text(), custom)
+            self.assertFalse(migration.remove_client_launcher(home))
+            self.assertEqual(path.read_text(), custom)
+
 
 if __name__ == '__main__':
     unittest.main()

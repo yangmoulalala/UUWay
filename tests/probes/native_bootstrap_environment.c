@@ -59,6 +59,48 @@ static void check_server_settle(void)
     CloseHandle(process);
     CloseHandle(stop);
 }
+static void check_login_gui_wait(void)
+{
+    check(!wcscmp(executable_basename(L"C:\\Program Files\\Netease\\GameViewer\\GameViewer.exe"),
+                  L"GameViewer.exe"));
+    check(!wcscmp(executable_basename(L"/tmp/GameViewer.exe"), L"GameViewer.exe"));
+    check(!wcscmp(executable_basename(L"GameViewer.exe"), L"GameViewer.exe"));
+    check(executable_basename(L"") == NULL);
+
+    HANDLE stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    check(stop != NULL);
+    /* Missing launcher and missing process name exits after grace window. */
+    ULONGLONG before = GetTickCount64();
+    check(wait_login_gui(NULL, L"uurb-no-such-gui-process.exe", stop, 30, 90) == ERROR_SUCCESS);
+    check(GetTickCount64() - before >= 80);
+
+    /* A running process keeps wait_login_gui alive until stop cancels it. */
+    WCHAR self_path[32768];
+    check(GetModuleFileNameW(NULL, self_path, ARRAYSIZE(self_path)) > 0);
+    const WCHAR *self_name = executable_basename(self_path);
+    check(self_name != NULL && any_process_named(self_name));
+    HANDLE worker = CreateThread(NULL, 0, request_stop, stop, 0, NULL);
+    check(worker != NULL);
+    before = GetTickCount64();
+    check(wait_login_gui(NULL, self_name, stop, 20, 60) == ERROR_CANCELLED);
+    check(GetTickCount64() - before < 4000);
+    check(WaitForSingleObject(worker, 1000) == WAIT_OBJECT_0);
+    CloseHandle(worker);
+    check(ResetEvent(stop));
+
+    /* A terminated launcher with no matching image name exits after grace. */
+    STARTUPINFOW startup = {.cb = sizeof(startup)};
+    PROCESS_INFORMATION child = {0};
+    check(CreateProcessW(self_path, NULL, NULL, NULL, FALSE, CREATE_SUSPENDED,
+                         NULL, NULL, &startup, &child));
+    check(TerminateProcess(child.hProcess, 0));
+    check(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0);
+    check(wait_login_gui(child.hProcess, L"uurb-no-such-gui-process.exe", stop, 20, 60) == ERROR_SUCCESS);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+    check(wait_login_gui(NULL, L"uurb-no-such-gui-process.exe", NULL, 20, 60) == ERROR_INVALID_HANDLE);
+    CloseHandle(stop);
+}
 static const WCHAR *environment_value(const WCHAR *block, const WCHAR *name)
 {
     size_t length = wcslen(name);
@@ -96,6 +138,7 @@ static BOOL WINAPI probe_create_process(LPCWSTR app, LPWSTR command, LPSECURITY_
 int wmain(void)
 {
     check_server_settle();
+    check_login_gui_wait();
     check(SetEnvironmentVariableW(L"UURB_NATIVE_BOOTSTRAP", L"1"));
     check(SetEnvironmentVariableW(L"UURB_CURSOR_STATE_PATH", L"Z:\\owned\\cursor.state"));
     check(SetEnvironmentVariableW(L"UURB_CURSOR_STATE_DIR", L"Z:\\owned"));

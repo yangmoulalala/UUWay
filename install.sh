@@ -116,7 +116,7 @@ signed_in() {
 
 trap 'die "第 ${current_step:-?} 步出错（上面是出错的命令）。修复后可以用 ./install.sh --from ${current_step:-1} 继续。"' ERR
 
-wine_env=(env "WINEPREFIX=$prefix" WINEDEBUG=-all)
+wine_env=(env "WINEPREFIX=$prefix" WINEDEBUG=-all WINEDLLOVERRIDES=winemenubuilder.exe=d)
 
 # ---------------------------------------------------------------------------
 current_step=1
@@ -250,6 +250,9 @@ if should_run 2; then
     # UU's terminal starts PowerShell; Wine must load UUWay's stand-in, not its placeholder.
     run "${wine_env[@]}" "$wine_dir/wine" reg add 'HKCU\Software\Wine\DllOverrides' \
         /v powershell.exe /t REG_SZ /d native /f
+    # Keep Wine from regenerating a direct UU远程.desktop that silently fails while the bridge runs.
+    run "${wine_env[@]}" "$wine_dir/wine" reg add 'HKCU\Software\Wine\DllOverrides' \
+        /v winemenubuilder.exe /t REG_SZ /d '' /f
     # Booting the prefix for reg also auto-starts GameViewerService, so -w alone never returns.
     run "${wine_env[@]}" "$wine_dir/wineserver" -k || true
     run "${wine_env[@]}" "$wine_dir/wineserver" -w

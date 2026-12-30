@@ -922,7 +922,7 @@ def recover_interrupted(prefix, state_parent):
                 raise ValueError('Invalid runtime link identity')
             created.append((Path(entry['path']), Path(entry['target']), tuple(identity)))
     env = dict(worker_environment(), WINEPREFIX=str(prefix), WINELOADER=WINE, WINEDEBUG='-all',
-               UURB_NATIVE_BOOTSTRAP='1', WINEDLLOVERRIDES='mscoree,mshtml=')
+               UURB_NATIVE_BOOTSTRAP='1', WINEDLLOVERRIDES='mscoree,mshtml=;winemenubuilder.exe=d')
     wine_locale(env)
     env.pop('UURB_CURSOR_STATE_PATH', None)
     env.pop('UURB_CURSOR_STATE_DIR', None)
@@ -1314,7 +1314,7 @@ def run(prefix, bundle, restore_state, state_parent, duration, with_input=False,
             os.link(staged, destination, follow_symlinks=False)
             staged.unlink()
         env = dict(worker_environment(), WINEPREFIX=str(prefix), WINELOADER=WINE, WINEDEBUG='-all,err+module',
-                   UURB_NATIVE_BOOTSTRAP='1', WINEDLLOVERRIDES='mscoree,mshtml=')
+                   UURB_NATIVE_BOOTSTRAP='1', WINEDLLOVERRIDES='mscoree,mshtml=;winemenubuilder.exe=d')
         wine_locale(env)
         for name in ('WINEDLLPATH', 'UURB_DXGI_CAPTURE_FD', 'UURB_DXGI_CAPTURE_SOCKET', 'UURB_DXGI_CAPTURE_OUTPUT',
                      'UURB_NVENC_SYNTHETIC_OUTPUT', 'VK_INSTANCE_LAYERS', 'DXVK_CONFIG', 'UURB_NATIVE_INPUT_ENABLED',

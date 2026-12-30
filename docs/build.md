@@ -79,11 +79,17 @@ UURB_NATIVE_BOOTSTRAP=1 /opt/wine-stable/bin/wine \
   "C:\\Program Files\\Netease\\GameViewer\\GameViewer.exe" UURB-NATIVE-LOGIN
 ```
 
-Log in, then quit UU completely. Finally let Wine load the terminal proxy instead of its built-in
-PowerShell placeholder:
+Log in, then quit UU completely. Once UUWay is installed, use `uuway open` (or the managed
+`UU远程` desktop entry) to open the desktop controller/login UI; it automatically pauses
+`uu-native-bridge.service`, raises an already running window on repeat clicks, and restarts
+the bridge once UU exits.
+
+Finally let Wine load the terminal proxy instead of its built-in PowerShell placeholder and
+disable `winemenubuilder.exe` so vendor UU updates do not recreate a broken direct shortcut:
 
 ```bash
 /opt/wine-stable/bin/wine reg add 'HKCU\Software\Wine\DllOverrides' /v powershell.exe /t REG_SZ /d native /f
+/opt/wine-stable/bin/wine reg add 'HKCU\Software\Wine\DllOverrides' /v winemenubuilder.exe /t REG_SZ /d '' /f
 ```
 
 ## 3. Build the native runtime

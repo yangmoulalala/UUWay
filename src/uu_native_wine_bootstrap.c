@@ -133,6 +133,59 @@ static DWORD attach_input(const WCHAR *folder, DWORD pid, DWORD timeout_ms)
 
 #include "uu_native_input_startup.h"
 
+static const WCHAR *executable_basename(const WCHAR *path)
+{
+    if (!path) return NULL;
+    const WCHAR *slash = wcsrchr(path, L'\\');
+    const WCHAR *forward = wcsrchr(path, L'/');
+    if (forward && (!slash || forward > slash)) slash = forward;
+    const WCHAR *name = slash ? slash + 1 : path;
+    return *name ? name : NULL;
+}
+
+static BOOL any_process_named(const WCHAR *name)
+{
+    if (!name || !*name) return FALSE;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return FALSE;
+    PROCESSENTRY32W entry = {.dwSize = sizeof(entry)};
+    BOOL found = FALSE;
+    if (Process32FirstW(snapshot, &entry)) do {
+        if (!_wcsicmp(entry.szExeFile, name)) {
+            found = TRUE;
+            break;
+        }
+    } while (Process32NextW(snapshot, &entry));
+    CloseHandle(snapshot);
+    return found;
+}
+
+/* Wait until stop is signaled or the UU GUI exits completely.
+ * GameViewer.exe is a short-lived wrapper that hands off to bin\GameViewer.exe
+ * (the same PE image name), so keep watching by process name with a short grace
+ * window after the wrapper exits or during an in-app restart. */
+static DWORD wait_login_gui(HANDLE launcher, const WCHAR *process_name, HANDLE stop,
+                            DWORD poll_ms, DWORD grace_ms)
+{
+    if (!stop) return ERROR_INVALID_HANDLE;
+    if (!poll_ms) poll_ms = 250;
+    ULONGLONG missing_since = 0;
+    for (;;) {
+        DWORD waited = WaitForSingleObject(stop, poll_ms);
+        if (waited == WAIT_OBJECT_0) return ERROR_CANCELLED;
+        if (waited != WAIT_TIMEOUT) return GetLastError();
+        BOOL alive = (launcher && WaitForSingleObject(launcher, 0) == WAIT_TIMEOUT) ||
+                     any_process_named(process_name);
+        if (alive) {
+            missing_since = 0;
+            continue;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (!missing_since) missing_since = now;
+        if (now - missing_since >= grace_ms) return ERROR_SUCCESS;
+    }
+}
+
 /* Login uses the same documented Windows service bootstrap as the runtime,
  * without capture hooks, registry changes or account access. Recent UU builds
  * otherwise stay on the splash screen waiting for GameViewerServer. */
@@ -171,7 +224,14 @@ static int login_gui(const WCHAR *executable, const WCHAR *token)
     event("login_service_bootstrap_accepted", 0);
     status = launch(executable, &gui);
     event("login_gui_started", status);
-    if (!status) WaitForSingleObject(stop, INFINITE);
+    if (!status) {
+        DWORD waited = wait_login_gui(gui.hProcess, executable_basename(executable), stop, 250, 3000);
+        if (waited == ERROR_SUCCESS) {
+            event("login_gui_exited", 0);
+        } else if (waited != ERROR_CANCELLED) {
+            status = waited;
+        }
+    }
 done:
     if (service) CloseServiceHandle(service);
     if (manager) CloseServiceHandle(manager);

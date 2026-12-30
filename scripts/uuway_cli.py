@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,7 @@ SERVICE_MARKER = '# Managed by UURB native installer;'
 DESKTOP_MARKER = '# Managed by UUWay console installer'
 AMD_DESKTOP_MARKER = '# Managed by UUWay AMD\n'
 FCITX_MARKER = '# Managed by uuway setup'
+WINE_NO_MENU_OVERRIDE = 'winemenubuilder.exe=d'
 HELPERS = ('uu-clipboard-bridge', 'uu-clipboard-files.exe', 'uu-conpty.dll',
            'uu-terminal-bridge', 'uu-terminal-proxy.exe')
 GPU_BACKENDS = ('nvidia', 'amd')
@@ -160,7 +162,10 @@ class Context:
         return self.home / '.config/systemd/user'
 
     def wine_env(self, **extra):
-        return dict(os.environ, WINEPREFIX=str(self.prefix), WINEDEBUG='-all', **extra)
+        overrides = extra.pop('WINEDLLOVERRIDES', None)
+        merged = f'{overrides};{WINE_NO_MENU_OVERRIDE}' if overrides else WINE_NO_MENU_OVERRIDE
+        return dict(os.environ, WINEPREFIX=str(self.prefix), WINEDEBUG='-all',
+                    WINEDLLOVERRIDES=merged, **extra)
 
     def run(self, argv, *, env=None, capture=False, check=True):
         """Show a command and run it; a dry run only shows it."""
@@ -528,6 +533,24 @@ def prefix_done(ctx):
         and not getattr(ctx.args, 'login', False)
 
 
+def login_token(ctx):
+    return f'UURB-NATIVE-LOGIN-{backend_for_context(ctx).upper()}'
+
+
+def stage_login_support(ctx, backend):
+    stage = ctx.state_dir / 'login-support'
+    if not ctx.dry_run:
+        stage.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for source, target in [('uu-native-bootstrap.exe', 'bootstrap.exe'),
+                               ('uu-native-winlogon.exe', 'winlogon.exe')]:
+            src = (backend_root(backend) or ROOT / 'build') / 'native-presenter' / source
+            dst = stage / target
+            if not same_file(src, dst):
+                # Replace atomically so a live bootstrap.exe keeps its mapped inode.
+                write_atomic(dst, src.read_bytes(), 0o755)
+    return stage
+
+
 def open_uu(ctx):
     """Open the login UI with the service bootstrap recent UU versions need."""
     wine = WINE_DIR / 'wine'
@@ -538,13 +561,7 @@ def open_uu(ctx):
     if unit_active(ctx, 'uu-native-bridge'):
         raise SetupError('UU 后台运行在独立显示中，无法在桌面打开它的窗口。需要重新登录时请运行 uuway setup --login。')
     backend = backend_for_context(ctx)
-    stage = ctx.state_dir / 'login-support'
-    if not ctx.dry_run:
-        stage.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for source, target in [('uu-native-bootstrap.exe', 'bootstrap.exe'),
-                               ('uu-native-winlogon.exe', 'winlogon.exe')]:
-            shutil.copy2((backend_root(backend) or ROOT / 'build') / 'native-presenter' / source,
-                         stage / target)
+    stage = stage_login_support(ctx, backend)
     # UU 4.42+ stays on its splash screen until GameViewerService is bootstrapped.
     argv = [str(wine), str(stage / 'bootstrap.exe'), '--login', executable,
             f'UURB-NATIVE-LOGIN-{backend.upper()}']
@@ -558,11 +575,151 @@ def open_uu(ctx):
                                 start_new_session=True)
 
 
+def notify_desktop(title, body=''):
+    if not shutil.which('notify-send'):
+        return
+    argv = ['notify-send', '--app-name=UU远程', '--icon=024B_GameViewer.0', title]
+    if body:
+        argv.append(body)
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5, check=False)
+
+
+def _log_desktop_event(ctx, message, *, notify=False, title=None):
+    if notify:
+        ctx.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
+        with contextlib.suppress(OSError):
+            with (ctx.state_dir / 'uuway-login.log').open('a') as stream:
+                stream.write(f'{timestamp} {message}\n')
+        if title:
+            notify_desktop(title, message)
+    else:
+        info(message)
+
+
+def stop_prefix_wine(ctx, *, kill=False, timeout=15):
+    wineserver = WINE_DIR / 'wineserver'
+    env = ctx.wine_env()
+    if kill:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run([str(wineserver), '-k'], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([str(wineserver), '-w'], env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+
+
+def stop_login_bootstrap(ctx, *, timeout=5):
+    bootstrap = ctx.state_dir / 'login-support/bootstrap.exe'
+    if not bootstrap.is_file():
+        return
+    env = ctx.wine_env(UURB_NATIVE_BOOTSTRAP='1')
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([str(WINE_DIR / 'wine'), str(bootstrap), '--stop', login_token(ctx)],
+                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+
+
+def _write_login_session(path, phase, *, restore_bridge=False):
+    payload = json.dumps(dict(version=1, phase=phase, pid=os.getpid(),
+                              restore_bridge=bool(restore_bridge))).encode()
+    write_atomic(path, payload, 0o600)
+
+
+def launch_desktop_uu(ctx, *, notify=False):
+    """Open the interactive UU desktop client cleanly, pausing and restoring the bridge."""
+    if not ctx.server_exe.is_file():
+        raise SetupError('UU 尚未安装，请先运行 uuway setup。')
+    ctx.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = ctx.state_dir / 'login.lock'
+    session_path = ctx.state_dir / 'login-session.json'
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    locked = False
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            session = read_json(session_path) or {}
+            if session.get('phase') == 'starting':
+                _log_desktop_event(ctx, 'UU 远程正在启动中，请稍候…',
+                                   notify=notify, title='UU 远程正在启动')
+                return 0
+            if not unit_active(ctx, 'uu-native-bridge'):
+                _log_desktop_event(ctx, '检测到 UU 远程已在运行，正在唤起窗口…', notify=notify)
+                proc = open_uu(ctx)
+                if proc is not None:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=10)
+            return 0
+
+        previous = read_json(session_path) or {}
+        bridge_was_active = unit_active(ctx, 'uu-native-bridge')
+        restore_bridge = bridge_was_active or bool(previous.get('restore_bridge'))
+        _write_login_session(session_path, 'starting', restore_bridge=restore_bridge)
+
+        if bridge_was_active:
+            _log_desktop_event(ctx, '已暂停 UUWay 后台被控服务，完全退出 UU 后会自动恢复',
+                               notify=notify, title='正在打开 UU 远程')
+            stop_result = systemctl(ctx, 'stop', BRIDGE_UNIT)
+            if stop_result.returncode != 0 and unit_active(ctx, 'uu-native-bridge'):
+                raise SetupError('无法停止 UUWay 桥接服务，请查看：journalctl --user -u uu-native-bridge -e')
+            stop_prefix_wine(ctx, kill=False, timeout=15)
+        else:
+            _log_desktop_event(ctx, '正在打开 UU 远程桌面窗口…',
+                               notify=notify, title='正在打开 UU 远程')
+
+        interrupted = False
+
+        def handle_signal(signum, frame):
+            nonlocal interrupted
+            interrupted = True
+            stop_login_bootstrap(ctx, timeout=3)
+
+        previous_handlers = {}
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(ValueError, OSError):
+                previous_handlers[sig] = signal.signal(sig, handle_signal)
+
+        try:
+            proc = open_uu(ctx)
+            _write_login_session(session_path, 'running', restore_bridge=restore_bridge)
+            if proc is not None:
+                proc.wait()
+        except Exception:
+            if notify:
+                notify_desktop('UU 远程启动失败', f'详情请查看 {ctx.state_dir / "uuway-login.log"}')
+            raise
+        finally:
+            for sig, handler in previous_handlers.items():
+                with contextlib.suppress(ValueError, OSError):
+                    signal.signal(sig, handler)
+            if restore_bridge:
+                stop_login_bootstrap(ctx, timeout=3)
+                stop_prefix_wine(ctx, kill=True, timeout=5 if interrupted else 15)
+                if not interrupted:
+                    _log_desktop_event(ctx, 'UU 远程已退出，正在恢复 UUWay 后台被控服务…', notify=notify)
+                start_result = systemctl(ctx, 'start', BRIDGE_UNIT)
+                if start_result.returncode == 0 and not interrupted:
+                    _log_desktop_event(ctx, 'UUWay 后台被控服务已自动恢复',
+                                       notify=notify, title='UU 远程已退出')
+            with contextlib.suppress(FileNotFoundError):
+                session_path.unlink()
+        return 0
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
 def command_open(args):
     ctx = Context(args)
-    if not ctx.server_exe.is_file():
-        raise SetupError('UU 尚未安装，请先运行 uuway-amd setup。')
-    open_uu(ctx)
+    return launch_desktop_uu(ctx, notify=bool(getattr(args, 'notify', False)))
 
 
 def prefix_run(ctx):
@@ -612,6 +769,9 @@ def prefix_run(ctx):
     # UU's terminal starts PowerShell; Wine must load UUWay's stand-in, not its placeholder.
     ctx.run([wine, 'reg', 'add', r'HKCU\Software\Wine\DllOverrides', '/v', 'powershell.exe',
              '/t', 'REG_SZ', '/d', 'native', '/f'], env=ctx.wine_env())
+    # Prevent Wine from regenerating a direct UU远程.desktop that collides with the bridge.
+    ctx.run([wine, 'reg', 'add', r'HKCU\Software\Wine\DllOverrides', '/v', 'winemenubuilder.exe',
+             '/t', 'REG_SZ', '/d', '', '/f'], env=ctx.wine_env())
     ctx.run([wineserver, '-k'], env=ctx.wine_env(), check=False)
     ctx.run([wineserver, '-w'], env=ctx.wine_env())
 
@@ -1012,15 +1172,31 @@ def remove_amd_launchers(ctx):
             warn(f'{path}：{error}')
 
 
+def client_launcher_command():
+    if ROOT == DEB_ROOT:
+        return '/usr/bin/uuway open --notify'
+    return f'{PYTHON} "{ROOT / "scripts/uuway_cli.py"}" open --notify'
+
+
 def launchers_done(ctx):
     if backend_for_context(ctx) == 'amd':
         return all(path.is_file() and path.read_text() == amd_launcher_text()
                    for path in amd_launcher_targets(ctx))
     desktop = ctx.home / '.local/share/applications/uuway.desktop'
     try:
-        return not desktop.read_text().startswith(DESKTOP_MARKER)
+        if desktop.read_text().startswith(DESKTOP_MARKER):
+            return False
     except OSError:
-        return True
+        pass
+    if ctx.server_exe.is_file():
+        import native_launcher_migration
+        client_desktop = ctx.home / '.local/share/applications' / native_launcher_migration.CLIENT_DESKTOP_NAME
+        try:
+            if client_desktop.read_text() != native_launcher_migration.client_launcher_text(client_launcher_command()):
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def launchers_run(ctx):
@@ -1047,10 +1223,18 @@ def launchers_run(ctx):
         result = native_launcher_migration.retire_legacy_launchers(ctx.home) if not ctx.dry_run else {}
     except ValueError as error:
         warn(f'旧入口没有处理：{error}')
-        return
+        result = {}
     if result.get('changed'):
         info('旧 UU 入口已停用并备份：' + str(result.get('backup')))
         ctx.run(['systemctl', '--user', 'daemon-reload'])
+    if ctx.server_exe.is_file() and not ctx.dry_run:
+        try:
+            import native_launcher_migration
+            client = native_launcher_migration.install_client_launcher(client_launcher_command(), ctx.home)
+            if client.get('changed'):
+                ok('已更新桌面客户端入口：UU远程（自动切换桥接并在退出后恢复）')
+        except ValueError as error:
+            warn(f'桌面客户端入口未更新：{error}')
 
 
 # --------------------------------------------------------------------- step: autologin
@@ -1902,6 +2086,11 @@ def command_uninstall(args):
         except OSError as error:
             warn(f'{path}：{error}')
     remove_amd_launchers(ctx)
+    if not ctx.dry_run:
+        with contextlib.suppress(OSError, ValueError):
+            import native_launcher_migration
+            if native_launcher_migration.remove_client_launcher(ctx.home):
+                info('删除受管的 UU 远程桌面客户端入口')
     ctx.run(['systemctl', '--user', 'daemon-reload'], check=False)
     if args.purge:
         for directory in (ctx.config_dir, ctx.state_dir, ctx.releases.parent):
@@ -1947,8 +2136,9 @@ def build_parser():
     setup.add_argument('--restart-display', action='store_true', help='重启显示服务以加载多屏与超级屏更新（移除现有超级屏）')
     setup.set_defaults(handler=command_setup)
 
-    launch = commands.add_parser('open', help='打开 UU 窗口（含新版 UU 登录所需的服务引导）')
+    launch = commands.add_parser('open', help='打开 UU 远程桌面客户端（自动暂停桥接并在退出后恢复）')
     launch.add_argument('--prefix', type=Path)
+    launch.add_argument('--notify', action='store_true', help='通过桌面通知汇报启动与恢复状态并写入日志')
     launch.set_defaults(handler=command_open)
 
     refresh = commands.add_parser('refresh', help='升级软件包后，重打运行时并重启桥接服务')
