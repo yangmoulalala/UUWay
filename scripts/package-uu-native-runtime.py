@@ -525,6 +525,13 @@ def verify(directory):
         # remain verifiable and reusable; new releases always carry it.
         if 'assets/uuway-penguin.bmp' not in manifest['files']:
             inputs.pop('assets/uuway-penguin.bmp', None)
+        # These scripts were introduced together without changing the bundle
+        # contract. Recovery and rollback still need to verify pre-Hyprland bundles.
+        desktop_scripts = {'scripts/native_desktop.py', 'scripts/hyprland-capture.py',
+                           'scripts/uuway_platform.py'}
+        if desktop_scripts.isdisjoint(manifest['files']):
+            for name in desktop_scripts:
+                inputs.pop(name)
         # This wrapper was added with multi-output capture. Old immutable
         # bundles did not need it; keep them verifiable for update/rollback.
         if (contract not in (VIRTUAL_INPUT_CONTRACT, VAAPI_VIRTUAL_INPUT_CONTRACT) and

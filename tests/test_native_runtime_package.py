@@ -597,6 +597,52 @@ class PackageIsolationTests(unittest.TestCase):
                 with self.assertRaises(OSError):
                     package.verify(bundle)
 
+    def test_pre_hyprland_bundles_verify_while_partial_desktop_scripts_are_rejected(self):
+        desktop_scripts = (
+            'scripts/native_desktop.py',
+            'scripts/hyprland-capture.py',
+            'scripts/uuway_platform.py',
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.fixture(root)
+            with patch.object(package, 'ROOT', root):
+                bundle = Path(package.package(root / 'releases', with_input=True)['bundle'])
+                manifest_path = bundle / 'manifest.json'
+                full_manifest = json.loads(manifest_path.read_text())
+                saved = {name: (bundle / name).read_bytes() for name in desktop_scripts}
+
+                # Partial omission of the co-introduced desktop scripts must fail verification.
+                for drop in (('scripts/native_desktop.py',),
+                             ('scripts/native_desktop.py', 'scripts/hyprland-capture.py')):
+                    with self.subTest(drop=drop):
+                        partial = json.loads(json.dumps(full_manifest))
+                        for name in drop:
+                            partial['files'].pop(name)
+                            (bundle / name).unlink()
+                        manifest_path.write_text(json.dumps(partial, indent=2, sort_keys=True) + '\n')
+                        with self.assertRaisesRegex(ValueError, 'Missing or unexpected bridge component'):
+                            package.verify(bundle)
+                        for name in drop:
+                            (bundle / name).write_bytes(saved[name])
+
+                # Removing all three simulates a real pre-Hyprland immutable bundle.
+                legacy = json.loads(json.dumps(full_manifest))
+                for name in desktop_scripts:
+                    legacy['files'].pop(name)
+                    (bundle / name).unlink()
+                manifest_path.write_text(json.dumps(legacy, indent=2, sort_keys=True) + '\n')
+                verified = package.verify(bundle)
+                self.assertEqual(verified['components_verified'], len(legacy['files']))
+
+                # Reusing a verified pre-Hyprland bundle produces a complete modern bundle.
+                upgraded = Path(package.package(root / 'releases-next', with_input=True,
+                                                reuse_runtime_from=bundle)['bundle'])
+                upgraded_manifest = json.loads((upgraded / 'manifest.json').read_text())
+                for name in desktop_scripts:
+                    self.assertIn(name, upgraded_manifest['files'])
+                package.verify(upgraded)
+
 
 if __name__ == '__main__':
     unittest.main()
