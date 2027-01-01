@@ -220,8 +220,23 @@ def systemctl(ctx, *args):
     return ctx.probe(['systemctl', '--user', *args])
 
 
+def unit_state(ctx, unit):
+    result = systemctl(ctx, 'is-active', unit + '.service')
+    state = result.stdout.strip() if isinstance(result.stdout, str) else ''
+    if state:
+        return state
+    return 'active' if result.returncode == 0 else 'inactive'
+
+
 def unit_active(ctx, unit):
-    return systemctl(ctx, 'is-active', '--quiet', unit + '.service').returncode == 0
+    return unit_state(ctx, unit) in ('active', 'reloading')
+
+
+def unit_busy(ctx, unit):
+    """True while the unit is running or transitioning (active/activating/reloading/deactivating)."""
+    if unit_active(ctx, unit):
+        return True
+    return unit_state(ctx, unit) in ('activating', 'deactivating')
 
 
 def read_json(path):
@@ -558,7 +573,7 @@ def open_uu(ctx):
     env = ctx.wine_env()
     # UU is single-instance per prefix and the bridge keeps its own UU in an
     # isolated display, so a direct launch only hands off and exits.
-    if unit_active(ctx, 'uu-native-bridge'):
+    if unit_busy(ctx, 'uu-native-bridge'):
         raise SetupError('UU 后台运行在独立显示中，无法在桌面打开它的窗口。需要重新登录时请运行 uuway setup --login。')
     backend = backend_for_context(ctx)
     stage = stage_login_support(ctx, backend)
@@ -566,6 +581,13 @@ def open_uu(ctx):
     argv = [str(wine), str(stage / 'bootstrap.exe'), '--login', executable,
             f'UURB-NATIVE-LOGIN-{backend.upper()}']
     env['UURB_NATIVE_BOOTSTRAP'] = '1'
+    # GameViewer's remote-control client forwards raw keystrokes so the remote
+    # machine's IME handles Chinese input.  Leave Wine out of the host XIM/IM
+    # pipeline; otherwise local Fcitx5/IBus hijacks Shift and composes locally
+    # instead of letting keys reach the remote session.
+    env['XMODIFIERS'] = '@im=none'
+    for var in ('GTK_IM_MODULE', 'QT_IM_MODULE', 'SDL_IM_MODULE', 'XIM', 'XIM_PROGRAM'):
+        env.pop(var, None)
     if ctx.dry_run:
         ctx.run(argv, env=env)
         return
@@ -607,10 +629,21 @@ def stop_prefix_wine(ctx, *, kill=False, timeout=15):
             subprocess.run([str(wineserver), '-k'], env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=timeout, check=False)
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
+    try:
         subprocess.run([str(wineserver), '-w'], env=env,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        if not kill:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run([str(wineserver), '-k'], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5, check=False)
+                subprocess.run([str(wineserver), '-w'], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def stop_login_bootstrap(ctx, *, timeout=5):
@@ -649,24 +682,29 @@ def launch_desktop_uu(ctx, *, notify=False):
                 _log_desktop_event(ctx, 'UU 远程正在启动中，请稍候…',
                                    notify=notify, title='UU 远程正在启动')
                 return 0
-            if not unit_active(ctx, 'uu-native-bridge'):
+            if not unit_busy(ctx, 'uu-native-bridge'):
                 _log_desktop_event(ctx, '检测到 UU 远程已在运行，正在唤起窗口…', notify=notify)
                 proc = open_uu(ctx)
                 if proc is not None:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=10)
+            else:
+                _log_desktop_event(ctx, '检测到后台被控服务正在运行，无法唤起桌面窗口；请先停止桥接服务或退出旧进程。',
+                                   notify=notify, title='UU 远程无法唤起')
             return 0
 
         previous = read_json(session_path) or {}
-        bridge_was_active = unit_active(ctx, 'uu-native-bridge')
-        restore_bridge = bridge_was_active or bool(previous.get('restore_bridge'))
+        bridge_state = unit_state(ctx, 'uu-native-bridge')
+        bridge_was_busy = bridge_state in ('active', 'activating', 'reloading', 'deactivating')
+        restore_bridge = bridge_state in ('active', 'activating', 'reloading') or bool(previous.get('restore_bridge'))
         _write_login_session(session_path, 'starting', restore_bridge=restore_bridge)
 
-        if bridge_was_active:
-            _log_desktop_event(ctx, '已暂停 UUWay 后台被控服务，完全退出 UU 后会自动恢复',
+        if bridge_was_busy:
+            _log_desktop_event(ctx, '已暂停 UUWay 后台被控服务，完全退出 UU 后会自动恢复' if restore_bridge
+                               else '正在等待 UUWay 后台被控服务完全停止…',
                                notify=notify, title='正在打开 UU 远程')
             stop_result = systemctl(ctx, 'stop', BRIDGE_UNIT)
-            if stop_result.returncode != 0 and unit_active(ctx, 'uu-native-bridge'):
+            if stop_result.returncode != 0 and unit_busy(ctx, 'uu-native-bridge'):
                 raise SetupError('无法停止 UUWay 桥接服务，请查看：journalctl --user -u uu-native-bridge -e')
             stop_prefix_wine(ctx, kill=False, timeout=15)
         else:
@@ -723,7 +761,7 @@ def command_open(args):
 
 
 def prefix_run(ctx):
-    if unit_active(ctx, 'uu-native-bridge'):
+    if unit_busy(ctx, 'uu-native-bridge'):
         info('先停止正在运行的 UUWay 服务（之后会重新启动）。')
         ctx.run(['systemctl', '--user', 'stop', 'uu-native-bridge.service'])
     wine = WINE_DIR / 'wine'
@@ -848,14 +886,49 @@ def fcitx_library():
     return ROOT / 'fcitx5/libuurb-native-ime.so'
 
 
+def resolve_fcitx_library():
+    """Return the Fcitx5 add-on .so from either a package install or a source checkout."""
+    for candidate in (fcitx_library(), ROOT / 'build/native-ime/libuurb-native-ime.so'):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def fcitx_conf_library(path):
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    match = re.search(r'^Library=(.+)$', text, re.M)
+    if not match:
+        return None
+    raw = match.group(1).strip()
+    return Path(raw if raw.endswith('.so') else raw + '.so')
+
+
 def fcitx_done(ctx):
-    return (not shutil.which('fcitx5') or not fcitx_library().is_file()
-            or fcitx_conf_path(ctx).is_file())
+    library = resolve_fcitx_library()
+    if not shutil.which('fcitx5') or library is None:
+        return True
+    conf = fcitx_conf_path(ctx)
+    if not conf.is_file():
+        return False
+    configured = fcitx_conf_library(conf)
+    try:
+        managed = conf.read_text().startswith(FCITX_MARKER)
+    except OSError:
+        return False
+    if managed:
+        return configured == library
+    return configured is not None and configured.is_file()
 
 
 def fcitx_run(ctx):
+    library = resolve_fcitx_library()
+    if library is None:
+        raise SetupError('找不到 Fcitx5 输入法插件库（libuurb-native-ime.so），请先运行 scripts/build-native-ime.sh。')
     conf = fcitx_conf_path(ctx)
-    content = FCITX_CONF.format(marker=FCITX_MARKER, library=str(fcitx_library().with_suffix('')))
+    content = FCITX_CONF.format(marker=FCITX_MARKER, library=str(library.with_suffix('')))
     if ctx.dry_run:
         info(f'（演练）会写入 {conf}')
         return
@@ -1012,7 +1085,7 @@ def runtime_run(ctx):
         # Reload the independent daemon on every runtime upgrade, including
         # fixes within the same virtual-display ABI. Text keeps running.
         ctx.restart_display = True
-    if unit_active(ctx, 'uu-native-bridge'):
+    if unit_busy(ctx, 'uu-native-bridge'):
         info('先停止 UUWay 桥接服务，写好配置后再启动。')
         ctx.run(['systemctl', '--user', 'stop', 'uu-native-bridge.service'])
     ok(f'运行时：{bundle}')
@@ -1035,8 +1108,10 @@ def runtime_run(ctx):
     backend_file = ctx.config_dir / 'text-backend.json'
     if not backend_file.exists():
         pgrep = ctx.probe(['pgrep', '-u', str(os.getuid()), '-x', 'fcitx5'])
+        configured = fcitx_conf_library(fcitx_conf_path(ctx))
+        addon_ready = configured is not None and configured.is_file()
         backend = 'fcitx' if (backend_name() == 'hyprland' or
-                              (pgrep.returncode == 0 and fcitx_conf_path(ctx).is_file())) else 'portal'
+                              (pgrep.returncode == 0 and addon_ready)) else 'portal'
         if ctx.dry_run:
             info(f'（演练）会写入 {backend_file}：{backend}')
         else:
@@ -1074,7 +1149,7 @@ def start_run(ctx):
     ctx.restart_bridge |= bool(getattr(ctx.args, 'restart_services', False))
     restart_display = ctx.restart_display or getattr(ctx.args, 'restart_display', False)
     if restart_display:
-        if unit_active(ctx, 'uu-native-bridge'):
+        if unit_busy(ctx, 'uu-native-bridge'):
             ctx.run(['systemctl', '--user', 'stop', 'uu-native-bridge.service'])
         info('加载多屏与超级屏显示服务；现有超级屏会移除。')
         ctx.run(['systemctl', '--user', 'restart', 'uu-native-display.service'])
@@ -1472,7 +1547,7 @@ STEPS = (
     ('autologin', '开机自动登录（远程使用推荐，可选）', autologin_done, autologin_run),
 )
 STEP_NAMES = tuple(name for name, *_ in STEPS)
-REFRESH_STEPS = ('helpers', 'runtime', 'start')
+REFRESH_STEPS = ('helpers', 'fcitx', 'runtime', 'start')
 
 
 def parse_steps(text):
@@ -1532,7 +1607,7 @@ def command_refresh(args):
     args.force = None
     args.system = False
     check_environment(ctx)
-    if unit_active(ctx, 'uu-native-bridge') and not ctx.confirm('刷新会重启桥接服务，正在进行的远程会话会断开。继续吗？'):
+    if unit_busy(ctx, 'uu-native-bridge') and not ctx.confirm('刷新会重启桥接服务，正在进行的远程会话会断开。继续吗？'):
         return 1
     with setup_lock(ctx):
         steps = set(REFRESH_STEPS)
@@ -1653,9 +1728,28 @@ def command_doctor(args):
             check('warn', '开机自动登录开给了另一个账号', f'{user}：重启后 {me} 的桌面不会自动出现，UU 不会上线')
         else:
             check('warn', '开机自动登录', '未开启：重启或断电恢复后需要有人在屏幕前登录，UU 才会上线；开启：uuway autologin on')
-    if shutil.which('fcitx5') and fcitx_library().is_file():
-        check('ok' if fcitx_conf_path(ctx).is_file() else 'warn', 'Fcitx5 输入法插件',
-              str(fcitx_conf_path(ctx)))
+    text_backend_cfg = read_json(ctx.config_dir / 'text-backend.json')
+    text_backend = text_backend_cfg.get('backend') if isinstance(text_backend_cfg, dict) else 'portal'
+    fcitx_lib = resolve_fcitx_library()
+    fcitx_conf = fcitx_conf_path(ctx)
+    if shutil.which('fcitx5') and (fcitx_lib is not None or fcitx_conf.is_file() or text_backend == 'fcitx'):
+        configured = fcitx_conf_library(fcitx_conf) if fcitx_conf.is_file() else None
+        if not fcitx_conf.is_file():
+            check('fail' if text_backend == 'fcitx' else 'warn', 'Fcitx5 输入法插件',
+                  f'未配置 {fcitx_conf}；运行 uuway setup --only fcitx 后执行 fcitx5 -r')
+        elif configured is None or not configured.is_file():
+            check('fail' if text_backend == 'fcitx' else 'warn', 'Fcitx5 输入法插件',
+                  f'配置指向的插件库不存在：{configured or fcitx_conf}；运行 uuway setup --only fcitx 后执行 fcitx5 -r')
+        elif fcitx_lib is not None and configured != fcitx_lib:
+            check('warn', 'Fcitx5 输入法插件',
+                  f'当前指向 {configured}，与本安装不一致（{fcitx_lib}）；运行 uuway setup --only fcitx 后执行 fcitx5 -r')
+        else:
+            check('ok', 'Fcitx5 输入法插件', f'{fcitx_conf} -> {configured}')
+    if text_backend == 'fcitx':
+        ime_sock = ctx.state_dir / 'ime.sock'
+        check('ok' if ime_sock.is_socket() else 'warn', 'Fcitx5 原生文字通道',
+              str(ime_sock) if ime_sock.is_socket()
+              else f'未检测到 {ime_sock}；请重启 Fcitx5（fcitx5 -r）以加载插件')
     for level, name, detail in update_notices(ctx):
         check(level, name, detail)
     failed = [item for item in results if item['level'] == 'fail']

@@ -800,9 +800,14 @@ class Console:
         if self.loading_preferences:
             return
         try:
-            _write_json(CONFIG_DIR / "text-backend.json", {"version": 1, "backend": "fcitx" if self.backend.get_active() == 1 else "portal"})
+            choice = "fcitx" if self.backend.get_active() == 1 else "portal"
+            _write_json(CONFIG_DIR / "text-backend.json", {"version": 1, "backend": choice})
             self.backend_saved = self.backend.get_active()
             self._needs_restart("文字输入")
+            if choice == "fcitx":
+                runtime = _runtime()
+                if runtime and not (Path(runtime["state_parent"]) / "ime.sock").is_socket():
+                    self.message("已切换为 Fcitx5；未检测到 ime.sock，请确保插件已安装并执行 fcitx5 -r 重启输入法。", "warning")
         except (OSError, ValueError) as error:
             self._restore_preference(self.backend, self.backend_saved)
             self.message(f"文字输入设置保存失败：{error}", "error")

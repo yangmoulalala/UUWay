@@ -198,7 +198,8 @@ current_step=2
 if should_run 2; then
     step_title 2 "安装并登录 UU 远程"
     # The service's UU holds the prefix; it starts again in step 6.
-    if systemctl --user is-active --quiet uu-native-bridge 2>/dev/null; then
+    bridge_state="$(systemctl --user is-active uu-native-bridge 2>/dev/null || true)"
+    if [[ "$bridge_state" =~ ^(active|activating|reloading|deactivating)$ ]]; then
         info "先停止正在运行的 UUWay 服务（第 6 步会重新启动）。"
         run systemctl --user stop uu-native-bridge
     fi
@@ -239,7 +240,7 @@ if should_run 2; then
         run cp "$repo_dir/build/native-presenter/uu-native-bootstrap.exe" "$login_stage/bootstrap.exe"
         run cp "$repo_dir/build/native-presenter/uu-native-winlogon.exe" "$login_stage/winlogon.exe"
         printf '   %s$ wine bootstrap.exe --login GameViewer.exe%s\n' "$dim" "$reset"
-        ((dry_run)) || UURB_NATIVE_BOOTSTRAP=1 "${wine_env[@]}" "$wine_dir/wine" "$login_stage/bootstrap.exe" \
+        ((dry_run)) || UURB_NATIVE_BOOTSTRAP=1 XMODIFIERS=@im=none GTK_IM_MODULE= QT_IM_MODULE= SDL_IM_MODULE= "${wine_env[@]}" "$wine_dir/wine" "$login_stage/bootstrap.exe" \
             --login 'C:\Program Files\Netease\GameViewer\GameViewer.exe' UURB-NATIVE-LOGIN \
             >>"$state_dir/login.log" 2>&1 || true &
         wait_for_user "在 UU 里登录并完全退出"
@@ -344,7 +345,8 @@ if should_run 6; then
         [[ -d "$bundle" ]] || die "打包没有产生运行时目录。"
     fi
     ok "运行时：$bundle"
-    if systemctl --user is-active --quiet uu-native-bridge 2>/dev/null; then
+    bridge_state="$(systemctl --user is-active uu-native-bridge 2>/dev/null || true)"
+    if [[ "$bridge_state" =~ ^(active|activating|reloading|deactivating)$ ]]; then
         run systemctl --user stop uu-native-bridge
     fi
     # The service refuses a prefix other users can enter; older installs left it 0775.
@@ -368,10 +370,17 @@ if should_run 6; then
     run env "WINEPREFIX=$prefix" WINEDEBUG=-all "$wine_dir/wineserver" -k || true
     run env "WINEPREFIX=$prefix" WINEDEBUG=-all "$wine_dir/wineserver" -w || true
 
+    # Install/sync the Fcitx5 add-on descriptor so source installs point at build/native-ime.
+    if command -v fcitx5 >/dev/null && [[ -f "$repo_dir/build/native-ime/libuurb-native-ime.so" ]]; then
+        fcitx_args=(setup --only fcitx --yes)
+        ((dry_run)) && fcitx_args+=(--dry-run)
+        run "$python" "$repo_dir/scripts/uuway_cli.py" "${fcitx_args[@]}"
+    fi
+
     # Phone IME text goes through Fcitx5 when it runs, otherwise through the portal.
     if [[ ! -f "$config_dir/text-backend.json" ]]; then
         backend=portal
-        pgrep -u "$USER" -x fcitx5 >/dev/null && backend=fcitx
+        pgrep -u "$USER" -x fcitx5 >/dev/null && [[ -f "$HOME/.local/share/fcitx5/addon/uurb-native-ime-v1.conf" ]] && backend=fcitx
         [[ "$desktop_backend" != hyprland ]] || backend=fcitx
         run mkdir -p "$config_dir"
         if ((dry_run)); then

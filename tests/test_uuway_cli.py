@@ -493,6 +493,22 @@ class FcitxStepTests(CliCase):
         with patch.object(cli.shutil, "which", return_value="/usr/bin/fcitx5"):
             self.assertTrue(cli.fcitx_done(ctx))  # the checkout has no add-on library
 
+    def test_source_build_library_is_discovered_and_replaces_stale_managed_conf(self):
+        library = self.checkout / "build/native-ime/libuurb-native-ime.so"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"\x7fELF")
+        ctx = self.context()
+        conf = cli.fcitx_conf_path(ctx)
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text(cli.FCITX_CONF.format(
+            marker=cli.FCITX_MARKER, library="/usr/lib/uuway/fcitx5/libuurb-native-ime"))
+        with patch.object(cli.shutil, "which", return_value="/usr/bin/fcitx5"):
+            self.assertEqual(cli.resolve_fcitx_library(), library)
+            self.assertFalse(cli.fcitx_done(ctx))
+            self.quiet(cli.fcitx_run, ctx)
+            self.assertTrue(cli.fcitx_done(ctx))
+        self.assertIn(f"Library={library.with_suffix('')}\n", conf.read_text())
+
 
 class LauncherAndUninstallTests(CliCase):
     def desktop(self, text):
@@ -543,7 +559,7 @@ class StepSelectionTests(CliCase):
                 seen = []
                 with patch.object(cli, 'ROOT', self.root), \
                         patch.object(cli, 'DEB_ROOT', self.root if packaged else self.root / 'package'), \
-                        patch.object(cli, 'check_environment'), patch.object(cli, 'unit_active', return_value=False), \
+                        patch.object(cli, 'check_environment'), patch.object(cli, 'unit_state', return_value='inactive'), \
                         patch.object(cli, 'run_steps', side_effect=lambda ctx, only, force: seen.append(only)):
                     args = cli.build_parser().parse_args(['refresh', '--yes', '--prefix', str(self.prefix)])
                     self.quiet(cli.command_refresh, args)
@@ -1478,7 +1494,7 @@ class DryRunTests(CliCase):
         rule = self.root / "rule"
         rule.write_text("# udev rule\n")
         # Whatever this machine has installed must not change which steps the plan walks through.
-        with patch.object(cli, "check_environment"), patch.object(cli, "unit_active", return_value=False), \
+        with patch.object(cli, "check_environment"), patch.object(cli, "unit_state", return_value="inactive"), \
                 patch.object(cli, "SHIPPED_RULE", rule), patch.object(cli, "LEGACY_RULE", self.root / "none"), \
                 patch.object(cli, "uinput_usable", return_value=False):
             result, output = self.quiet(cli.command_setup, args)
@@ -1768,6 +1784,35 @@ class DoctorTests(CliCase):
         self.assertIn("服务配置", failed)
         self.assertIn("UU 已安装", failed)
 
+    def test_doctor_flags_broken_fcitx_addon_library_and_missing_ime_socket(self):
+        ctx = self.context()
+        ctx.config_dir.mkdir(mode=0o700, parents=True)
+        (ctx.config_dir / "text-backend.json").write_text(json.dumps({"version": 1, "backend": "fcitx"}))
+        library = self.checkout / "build/native-ime/libuurb-native-ime.so"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"\x7fELF")
+        conf = cli.fcitx_conf_path(ctx)
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text(cli.FCITX_CONF.format(
+            marker=cli.FCITX_MARKER, library="/usr/lib/uuway/fcitx5/libuurb-native-ime"))
+        args = Namespace(prefix=self.prefix, json=True)
+        with patch.object(cli.Context, "probe", lambda self, argv, **kw: completed(argv, 127)), \
+                patch.object(cli.shutil, "which", return_value="/usr/bin/fcitx5"):
+            _, output = self.quiet(cli.command_doctor, args)
+        by_name = {item["name"]: item for item in json.loads(output)}
+        self.assertEqual(by_name["Fcitx5 输入法插件"]["level"], "fail")
+        self.assertIn("/usr/lib/uuway/fcitx5/libuurb-native-ime.so", by_name["Fcitx5 输入法插件"]["detail"])
+        self.assertEqual(by_name["Fcitx5 原生文字通道"]["level"], "warn")
+        # After fixing the add-on config, the add-on check turns ok (ime.sock still warns until fcitx5 -r).
+        conf.write_text(cli.FCITX_CONF.format(
+            marker=cli.FCITX_MARKER, library=str(library.with_suffix(""))))
+        with patch.object(cli.Context, "probe", lambda self, argv, **kw: completed(argv, 127)), \
+                patch.object(cli.shutil, "which", return_value="/usr/bin/fcitx5"):
+            _, output = self.quiet(cli.command_doctor, args)
+        by_name = {item["name"]: item for item in json.loads(output)}
+        self.assertEqual(by_name["Fcitx5 输入法插件"]["level"], "ok")
+        self.assertEqual(by_name["Fcitx5 原生文字通道"]["level"], "warn")
+
 
 class DesktopClientLaunchTests(CliCase):
     def test_wine_env_always_disables_winemenubuilder(self):
@@ -1797,17 +1842,17 @@ class DesktopClientLaunchTests(CliCase):
         self.make_prefix()
         ctx = self.context()
         events = []
-        active = {"bridge": True}
+        state = {"bridge": "active"}
 
-        def fake_unit_active(c, name):
-            return active["bridge"]
+        def fake_unit_state(c, name):
+            return state["bridge"]
 
         def fake_systemctl(c, *args):
             events.append(("systemctl", *args))
             if args == ("stop", cli.BRIDGE_UNIT):
-                active["bridge"] = False
+                state["bridge"] = "inactive"
             elif args == ("start", cli.BRIDGE_UNIT):
-                active["bridge"] = True
+                state["bridge"] = "active"
             return completed(["systemctl", "--user", *args], 0)
 
         def fake_stop_wine(c, *, kill=False, timeout=15):
@@ -1816,7 +1861,7 @@ class DesktopClientLaunchTests(CliCase):
         proc = Mock()
         proc.wait.side_effect = lambda: (events.append(("wait", (ctx.state_dir / "login-session.json").read_text())), 0)[1]
 
-        with patch.object(cli, "unit_active", side_effect=fake_unit_active), \
+        with patch.object(cli, "unit_state", side_effect=fake_unit_state), \
                 patch.object(cli, "systemctl", side_effect=fake_systemctl), \
                 patch.object(cli, "stop_prefix_wine", side_effect=fake_stop_wine), \
                 patch.object(cli, "stop_login_bootstrap", side_effect=lambda *a, **kw: events.append(("stop_bootstrap",))), \
@@ -1836,6 +1881,105 @@ class DesktopClientLaunchTests(CliCase):
         self.assertFalse((ctx.state_dir / "login-session.json").exists())
         self.assertGreaterEqual(notify_mock.call_count, 2)
 
+    def test_launch_while_bridge_activating_stops_and_restores_bridge(self):
+        self.make_prefix()
+        ctx = self.context()
+        events = []
+        state = {"bridge": "activating"}
+
+        def fake_unit_state(c, name):
+            return state["bridge"]
+
+        def fake_systemctl(c, *args):
+            events.append(("systemctl", *args))
+            if args == ("stop", cli.BRIDGE_UNIT):
+                state["bridge"] = "inactive"
+            elif args == ("start", cli.BRIDGE_UNIT):
+                state["bridge"] = "active"
+            return completed(["systemctl", "--user", *args], 0)
+
+        proc = Mock()
+        proc.wait.side_effect = lambda: (events.append(("wait", (ctx.state_dir / "login-session.json").read_text())), 0)[1]
+
+        with patch.object(cli, "unit_state", side_effect=fake_unit_state), \
+                patch.object(cli, "systemctl", side_effect=fake_systemctl), \
+                patch.object(cli, "stop_prefix_wine", side_effect=lambda c, *, kill=False, timeout=15: events.append(("wineserver", kill))), \
+                patch.object(cli, "stop_login_bootstrap", side_effect=lambda *a, **kw: events.append(("stop_bootstrap",))), \
+                patch.object(cli, "open_uu", return_value=proc) as open_mock, \
+                patch.object(cli, "notify_desktop"):
+            code = cli.launch_desktop_uu(ctx, notify=True)
+
+        self.assertEqual(code, 0)
+        open_mock.assert_called_once_with(ctx)
+        self.assertEqual(events[0], ("systemctl", "stop", cli.BRIDGE_UNIT))
+        self.assertEqual(events[1], ("wineserver", False))
+        self.assertEqual(json.loads(events[2][1])["restore_bridge"], True)
+        self.assertEqual(events[5], ("systemctl", "start", cli.BRIDGE_UNIT))
+
+    def test_launch_while_bridge_deactivating_waits_without_forcing_restore(self):
+        self.make_prefix()
+        ctx = self.context()
+        events = []
+        state = {"bridge": "deactivating"}
+
+        def fake_systemctl(c, *args):
+            events.append(("systemctl", *args))
+            if args == ("stop", cli.BRIDGE_UNIT):
+                state["bridge"] = "inactive"
+            return completed(["systemctl", "--user", *args], 0)
+
+        proc = Mock()
+        proc.wait.return_value = 0
+        with patch.object(cli, "unit_state", side_effect=lambda c, name: state["bridge"]), \
+                patch.object(cli, "systemctl", side_effect=fake_systemctl), \
+                patch.object(cli, "stop_prefix_wine", side_effect=lambda c, *, kill=False, timeout=15: events.append(("wineserver", kill))), \
+                patch.object(cli, "stop_login_bootstrap"), \
+                patch.object(cli, "open_uu", return_value=proc), \
+                patch.object(cli, "notify_desktop"):
+            code = cli.launch_desktop_uu(ctx, notify=True)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(events, [("systemctl", "stop", cli.BRIDGE_UNIT), ("wineserver", False)])
+
+    def test_open_uu_refuses_while_bridge_is_activating(self):
+        ctx = self.context()
+        with patch.object(cli, "unit_state", return_value="activating"), \
+                patch.object(cli.subprocess, "Popen") as launch:
+            with self.assertRaisesRegex(cli.SetupError, "setup --login"):
+                cli.open_uu(ctx)
+        launch.assert_not_called()
+
+    def test_open_uu_disables_host_xim_so_remote_ime_receives_shift_and_keys(self):
+        ctx = self.context()
+        stage_src = self.checkout / "build/native-presenter"
+        stage_src.mkdir(parents=True, exist_ok=True)
+        for name in ("uu-native-bootstrap.exe", "uu-native-winlogon.exe"):
+            (stage_src / name).write_bytes(b"MZ")
+        with patch.dict(os.environ, {"XMODIFIERS": "@im=fcitx", "GTK_IM_MODULE": "fcitx",
+                                     "QT_IM_MODULE": "fcitx", "SDL_IM_MODULE": "fcitx"}), \
+                patch.object(cli, "unit_state", return_value="inactive"), \
+                patch.object(cli, "backend_for_context", return_value="nvidia"), \
+                patch.object(cli.subprocess, "Popen") as launch:
+            cli.open_uu(ctx)
+        env = launch.call_args.kwargs["env"]
+        self.assertEqual(env["XMODIFIERS"], "@im=none")
+        for var in ("GTK_IM_MODULE", "QT_IM_MODULE", "SDL_IM_MODULE", "XIM", "XIM_PROGRAM"):
+            self.assertNotIn(var, env)
+
+    def test_stop_prefix_wine_falls_back_to_kill_when_wait_times_out(self):
+        ctx = self.context()
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv[-1])
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return completed(argv)
+
+        with patch.object(cli.subprocess, "run", side_effect=fake_run):
+            cli.stop_prefix_wine(ctx, kill=False, timeout=1)
+        self.assertEqual(calls, ["-w", "-k", "-w"])
+
     def test_launch_restores_bridge_even_when_open_fails(self):
         self.make_prefix()
         ctx = self.context()
@@ -1845,7 +1989,7 @@ class DesktopClientLaunchTests(CliCase):
             calls.append(args)
             return completed(["systemctl", "--user", *args], 0)
 
-        with patch.object(cli, "unit_active", return_value=True), \
+        with patch.object(cli, "unit_state", return_value="active"), \
                 patch.object(cli, "systemctl", side_effect=fake_systemctl), \
                 patch.object(cli, "stop_prefix_wine"), \
                 patch.object(cli, "stop_login_bootstrap"), \
@@ -1885,12 +2029,31 @@ class DesktopClientLaunchTests(CliCase):
         raise_proc = Mock()
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with patch.object(cli, "unit_active", return_value=False), \
+            with patch.object(cli, "unit_state", return_value="inactive"), \
                     patch.object(cli, "open_uu", return_value=raise_proc) as open_mock:
                 code = cli.launch_desktop_uu(ctx, notify=True)
             self.assertEqual(code, 0)
             open_mock.assert_called_once_with(ctx)
             raise_proc.wait.assert_called_once_with(timeout=10)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    def test_repeat_click_while_locked_and_bridge_busy_notifies_instead_of_silent_noop(self):
+        self.make_prefix()
+        ctx = self.context()
+        ctx.state_dir.mkdir(mode=0o700, parents=True)
+        (ctx.state_dir / "login-session.json").write_text(json.dumps({"phase": "running"}))
+        lock_fd = os.open(ctx.state_dir / "login.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(cli, "unit_state", return_value="active"), \
+                    patch.object(cli, "open_uu") as open_mock, \
+                    patch.object(cli, "notify_desktop") as notify_mock:
+                code = cli.launch_desktop_uu(ctx, notify=True)
+            self.assertEqual(code, 0)
+            open_mock.assert_not_called()
+            notify_mock.assert_called_once()
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
