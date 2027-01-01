@@ -240,7 +240,7 @@ if should_run 2; then
         run cp "$repo_dir/build/native-presenter/uu-native-bootstrap.exe" "$login_stage/bootstrap.exe"
         run cp "$repo_dir/build/native-presenter/uu-native-winlogon.exe" "$login_stage/winlogon.exe"
         printf '   %s$ wine bootstrap.exe --login GameViewer.exe%s\n' "$dim" "$reset"
-        ((dry_run)) || UURB_NATIVE_BOOTSTRAP=1 XMODIFIERS=@im=none GTK_IM_MODULE= QT_IM_MODULE= SDL_IM_MODULE= "${wine_env[@]}" "$wine_dir/wine" "$login_stage/bootstrap.exe" \
+        ((dry_run)) || UURB_NATIVE_BOOTSTRAP=1 XMODIFIERS=@im=none GTK_IM_MODULE='' QT_IM_MODULE='' SDL_IM_MODULE='' "${wine_env[@]}" "$wine_dir/wine" "$login_stage/bootstrap.exe" \
             --login 'C:\Program Files\Netease\GameViewer\GameViewer.exe' UURB-NATIVE-LOGIN \
             >>"$state_dir/login.log" 2>&1 || true &
         wait_for_user "在 UU 里登录并完全退出"
@@ -400,7 +400,7 @@ if should_run 6; then
     run systemctl --user daemon-reload
     info "加载多屏与超级屏显示服务（移除现有超级屏，保留文字服务）"
     run systemctl --user restart uu-native-display
-    run systemctl --user enable --now uu-native-display uu-native-text uu-native-bridge
+    run systemctl --user enable --now uu-native-grant-guard uu-native-display uu-native-text uu-native-bridge
     # A re-run brings in the new runtime.
     run systemctl --user restart uu-native-bridge
     if ((!dry_run)); then
